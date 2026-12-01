@@ -9,6 +9,9 @@ Endpoints are specified in docs/API.md - keep this file in sync with it.
 from __future__ import annotations
 
 import argparse
+import asyncio
+import dataclasses
+from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
@@ -54,14 +57,18 @@ def _quorum_param(request: web.Request, name: str, default: int, n: int) -> int:
     return value
 
 
-def build_app(node_id: str, config_path: str) -> web.Application:
+def build_app(node_id: str, config_path: str, data_dir: str | None = None) -> web.Application:
+    """data_dir overrides the config's storage.data_dir (None keeps the config value)."""
     cfg = load_config(config_path)
+    if data_dir is not None:
+        cfg = dataclasses.replace(cfg, data_dir=data_dir)
     me = cfg.node(node_id)
     app = web.Application()
     app[CFG_KEY] = cfg
     app[NODE_KEY] = me
 
-    store = LocalStore()
+    store = LocalStore(Path(cfg.data_dir) / f"{me.id}.log" if cfg.data_dir else None,
+                       fsync=cfg.fsync)
     ring = ConsistentHashRing(cfg.node_ids, cfg.vnodes)
     shim = NetworkShim(me.id, {n.id: n.url for n in cfg.nodes},
                        cfg.delay_min_ms, cfg.delay_max_ms)
@@ -139,6 +146,31 @@ def build_app(node_id: str, config_path: str) -> web.Application:
             return _bad_request(str(exc))
         return web.json_response({"key": key, "version": version.to_dict(), "acks": acks})
 
+    async def kv_delete(request: web.Request) -> web.Response:
+        """DELETE /kv/{key}?w=..  body (optional) {"context", "client_id"}: writes a tombstone."""
+        key = request.match_info["key"]
+        try:
+            w = _quorum_param(request, "w", cfg.default_w, cfg.n)
+            body = await request.json() if request.can_read_body else {}
+        except ValueError as exc:
+            return _bad_request(str(exc))
+        if not isinstance(body, dict):
+            return _bad_request("body must be a JSON object")
+        client_id = body.get("client_id")
+        if not isinstance(client_id, str) or not client_id:
+            return _bad_request("'client_id' must be a non-empty string")
+        context = body.get("context") or {}
+        if not isinstance(context, dict):
+            return _bad_request("'context' must be a JSON object (vector clock)")
+        try:
+            version, acks = await coordinator.put(key, None, context, client_id, w,
+                                                  deleted=True)
+        except QuorumNotMet as exc:
+            return _quorum_failed(exc)
+        except ValueError as exc:
+            return _bad_request(str(exc))
+        return web.json_response({"key": key, "version": version.to_dict(), "acks": acks})
+
     # ---- internal replica API -----------------------------------------------------
     def _partitioned(request: web.Request) -> web.Response | None:
         sender = request.headers.get(FROM_HEADER)
@@ -160,6 +192,33 @@ def build_app(node_id: str, config_path: str) -> web.Application:
         except (ValueError, KeyError, TypeError) as exc:
             return _bad_request(str(exc))
         return web.json_response(result)
+
+    async def internal_sync(request: web.Request) -> web.Response:
+        """Anti-entropy: compare the sender's digests with ours."""
+        if (resp := _partitioned(request)) is not None:
+            return resp
+        try:
+            body = await request.json()
+            digests = body.get("digests") or {}
+            if not isinstance(digests, dict):
+                raise ValueError("'digests' must be an object")
+        except (ValueError, AttributeError) as exc:
+            return _bad_request(str(exc))
+        sender = request.headers.get(FROM_HEADER, "")
+        return web.json_response(coordinator.answer_sync(sender, digests))
+
+    async def internal_batch(request: web.Request) -> web.Response:
+        """Anti-entropy: apply versions for several keys at once."""
+        if (resp := _partitioned(request)) is not None:
+            return resp
+        try:
+            body = await request.json()
+            changed = 0
+            for key, vs in (body.get("items") or {}).items():
+                changed += store.put_many(key, (Version.from_dict(v) for v in vs))
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            return _bad_request(str(exc))
+        return web.json_response({"ok": True, "changed": changed})
 
     # ---- admin / fault injection ----------------------------------------------------
     async def admin_partition(request: web.Request) -> web.Response:
@@ -194,20 +253,37 @@ def build_app(node_id: str, config_path: str) -> web.Application:
             "blocked": sorted(shim.blocked),
             "delay": _delay_dict(),
             "conflict_policy": coordinator.conflict_policy,
+            "anti_entropy_ms": cfg.anti_entropy_ms,
+            "durable": cfg.data_dir is not None,
             "store": store.dump(),
         })
 
+    background: list[asyncio.Task] = []
+
+    async def start_background(app: web.Application) -> None:
+        if cfg.anti_entropy_ms > 0:
+            background.append(asyncio.ensure_future(
+                coordinator.anti_entropy_loop(cfg.anti_entropy_ms)))
+
     async def cleanup(app: web.Application) -> None:
+        for task in background:
+            task.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
         await coordinator.close()
         await shim.close()
+        store.close()
 
+    app.on_startup.append(start_background)
     app.on_cleanup.append(cleanup)
 
     app.router.add_get("/health", health)
     app.router.add_get("/kv/{key}", kv_get)
     app.router.add_put("/kv/{key}", kv_put)
+    app.router.add_delete("/kv/{key}", kv_delete)
     app.router.add_get("/internal/replica/{key}", internal_get)
     app.router.add_put("/internal/replica/{key}", internal_put)
+    app.router.add_post("/internal/sync", internal_sync)
+    app.router.add_post("/internal/batch", internal_batch)
     app.router.add_post("/admin/partition", admin_partition)
     app.router.add_post("/admin/heal", admin_heal)
     app.router.add_post("/admin/delay", admin_delay)
@@ -219,9 +295,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run one key-value store node")
     parser.add_argument("--node-id", required=True)
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
+    parser.add_argument("--data-dir", default=None,
+                        help="directory for the durable log (overrides storage.data_dir)")
     args = parser.parse_args()
     use_1ms_timer()   # accurate injected delays on Windows (see timer_resolution.py)
-    app = build_app(args.node_id, args.config)
+    app = build_app(args.node_id, args.config, args.data_dir)
     node = app[NODE_KEY]
     web.run_app(app, host=node.host, port=node.port, print=None)
 

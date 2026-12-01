@@ -1,0 +1,5 @@
+check,ok,detail
+victim holds v1 for every key before the crash,1,
+W=2 writes succeed while the victim is down,1,20/20
+restarted victim recovered its data from the log,1,
+anti-entropy delivered every missed write without any read,1,20/20 keys after 10s max

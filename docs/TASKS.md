@@ -14,7 +14,7 @@ cd dynamo-inspired-key-value-store
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-pytest                      # should show 28 passed
+pytest                      # should show 62 passed
 ```
 
 If `Activate.ps1` is blocked, run this once: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
@@ -70,7 +70,7 @@ If `Activate.ps1` is blocked, run this once: `Set-ExecutionPolicy -Scope Current
 ## Person C: client and experiments
 
 - [x] **Days 3–5:** `client/client.py`: `get`, `put`, `reconcile`
-  - follow **all three client rules** in `docs/API.md`, especially **per-key own-clock tracking**
+  - follow **all four client rules** in `docs/API.md`, especially **per-key own-clock tracking**
   - until B's routes exist, test against a small fake aiohttp server that returns the JSON shapes from API.md
 - [x] **Days 6–8:** log every client call to `experiments/oplog.py`, then write `experiments/latency.py` (p50/p95/p99 per R/W)
 - [x] **Days 10–12:** `experiments/stale_reads.py`: random coordinator per request, one `client_id` per task

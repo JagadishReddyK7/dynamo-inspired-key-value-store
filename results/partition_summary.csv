@@ -1,0 +1,17 @@
+policy,phase,side,op,quorum,ok,versions_returned,values
+siblings,partitioned,minority,get,R=2,0,,
+siblings,partitioned,minority,put,W=2,0,,
+siblings,partitioned,minority,get,R=1,1,2,rejected|v0
+siblings,partitioned,minority,put,W=1,1,,
+siblings,partitioned,majority,get,R=2,1,1,v0
+siblings,partitioned,majority,put,W=2,1,,
+siblings,healed,all,get,R=3,1,2,v1|v2
+siblings,reconciled,all,get,R=3,1,1,v1+v2
+lww,partitioned,minority,get,R=2,0,,
+lww,partitioned,minority,put,W=2,0,,
+lww,partitioned,minority,get,R=1,1,1,v0
+lww,partitioned,minority,put,W=1,1,,
+lww,partitioned,majority,get,R=2,1,1,v0
+lww,partitioned,majority,put,W=2,1,,
+lww,healed,all,get,R=3,1,1,v1
+lww,reconciled,all,get,R=3,1,1,v3

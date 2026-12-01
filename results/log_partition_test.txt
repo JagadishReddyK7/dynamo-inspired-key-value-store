@@ -1,0 +1,48 @@
+
+=== policy: siblings ===
+  key 'partition-siblings-k-0c089c': replicas a=n3 b=n5 c=n4; side1=['n1', 'n2', 'n3', 'n5'] side2=[n4]
+  [PASS] side2: R=2 read fails
+  [PASS] side2: W=2 write fails
+  [PASS] side2: R=1 read + W=1 write of v2 succeed
+  [PASS] side1: R=2 read succeeds and sees v0
+  [PASS] side1: W=2 write of v1 succeeds
+  [PASS] R=3 read returns exactly 2 siblings {v1, v2}
+  [PASS] sibling clocks are concurrent
+  [PASS] read context covers both writes
+  [PASS] after read repair a, b, c hold the same version set
+  replica contents after heal + read repair:
+    n3: ['v1' VC{c0-5254e1:1, c1-985c57:1}, 'v2' VC{c0-5254e1:1, c2-70b974:2}]
+    n5: ['v1' VC{c0-5254e1:1, c1-985c57:1}, 'v2' VC{c0-5254e1:1, c2-70b974:2}]
+    n4: ['v2' VC{c0-5254e1:1, c2-70b974:2}, 'v1' VC{c0-5254e1:1, c1-985c57:1}]
+  [PASS] client reconciliation leaves 1 merged version
+  [PASS] all replicas hold only the merged version
+  replica contents after reconciliation:
+    n3: ['v1+v2' VC{c0-5254e1:1, c1-985c57:1, c2-70b974:2, c3-7dc811:1}]
+    n5: ['v1+v2' VC{c0-5254e1:1, c1-985c57:1, c2-70b974:2, c3-7dc811:1}]
+    n4: ['v1+v2' VC{c0-5254e1:1, c1-985c57:1, c2-70b974:2, c3-7dc811:1}]
+  -> siblings: PASS
+
+=== policy: lww ===
+  key 'partition-lww-k-c8393d': replicas a=n5 b=n2 c=n1; side1=['n2', 'n3', 'n4', 'n5'] side2=[n1]
+  [PASS] side2: R=2 read fails
+  [PASS] side2: W=2 write fails
+  [PASS] side2: R=1 read + W=1 write of v2 succeed
+  [PASS] side1: R=2 read succeeds and sees v0
+  [PASS] side1: W=2 write of v1 succeeds
+  [PASS] R=3 read returns only the LWW winner 'v1'
+  [PASS] read context covers both writes
+  [PASS] after read repair a, b, c hold the same version set
+  replica contents after heal + read repair:
+    n5: ['v1' VC{c0-47110d:1, c1-ce02dd:1}, 'v2' VC{c0-47110d:1, c2-78f15f:1}]
+    n2: ['v1' VC{c0-47110d:1, c1-ce02dd:1}, 'v2' VC{c0-47110d:1, c2-78f15f:1}]
+    n1: ['v2' VC{c0-47110d:1, c2-78f15f:1}, 'v1' VC{c0-47110d:1, c1-ce02dd:1}]
+  [PASS] a write with the read context supersedes both versions everywhere
+  replica contents after reconciliation:
+    n5: ['v3' VC{c0-47110d:1, c1-ce02dd:1, c2-78f15f:1, c3-770b3b:1}]
+    n2: ['v3' VC{c0-47110d:1, c1-ce02dd:1, c2-78f15f:1, c3-770b3b:1}]
+    n1: ['v3' VC{c0-47110d:1, c1-ce02dd:1, c2-78f15f:1, c3-770b3b:1}]
+  -> lww: PASS
+
+wrote /Users/erva_rishitha/Downloads/Distri_Project/dynamo-inspired-key-value-store/results/partition_summary.csv
+
+OVERALL: PASS

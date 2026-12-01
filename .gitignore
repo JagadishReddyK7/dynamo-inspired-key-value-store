@@ -2,4 +2,16 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-results/
+.DS_Store
+.claude
+
+# durable node logs from run_cluster.py --data-dir
+data/
+
+# LaTeX build files (report.tex and report.pdf are kept)
+report/*.aux
+report/*.log
+report/*.out
+
+# personal Claude Code settings
+.claude/settings.local.json

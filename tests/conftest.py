@@ -26,7 +26,7 @@ def free_ports(count: int) -> list[int]:
 
 
 def write_config(path, ports, policy="siblings", delay=(0, 0), timeout_ms=1000,
-                 default_r=2, default_w=2):
+                 default_r=2, default_w=2, anti_entropy_ms=0, data_dir=None):
     cfg = {
         "nodes": [{"id": f"n{i + 1}", "host": "127.0.0.1", "port": p} for i, p in enumerate(ports)],
         "replication": {"n": 3, "vnodes": 64},
@@ -34,6 +34,8 @@ def write_config(path, ports, policy="siblings", delay=(0, 0), timeout_ms=1000,
                    "request_timeout_ms": timeout_ms},
         "conflict_policy": policy,
         "network": {"delay_min_ms": delay[0], "delay_max_ms": delay[1]},
+        "anti_entropy": {"interval_ms": anti_entropy_ms},
+        "storage": {"data_dir": str(data_dir) if data_dir else None},
     }
     path.write_text(json.dumps(cfg), encoding="utf-8")
     return path

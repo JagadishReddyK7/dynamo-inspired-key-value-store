@@ -22,8 +22,15 @@ value it returned is smaller than the latest acknowledged value.
 Expected: ~0% stale when R + W > N (=3); non-zero when R + W <= N, rising with
 delay variance.
 
+--partition: run the same workload while one replica of the key is cut off
+(a symmetric 1 | 2 partition, healed after each setting). Requests still go to
+random nodes, so some land on the isolated replica. Strict quorums mean an
+acknowledged write and a successful read still overlap when R + W > N, so the
+expectation is unchanged: 0% stale for R + W > N; for R + W <= N writes and
+reads on different sides of the cut make stale reads much more frequent.
+
 Usage:  python experiments/stale_reads.py [--trials 5] [--writes 100] [--readers 4]
-                                          [--delay 5 50] [--name stale_reads]
+                                          [--delay 5 50] [--name stale_reads] [--partition]
 Output: results/<name>.csv (op log), results/<name>_summary.csv
 """
 
@@ -89,9 +96,14 @@ async def run(args) -> Path:
                     key = f"{args.name}-r{r}w{w}-t{trial}"
                     exp = tag(r, w, trial)
                     done = asyncio.Event()
+                    if args.partition:
+                        cut = c.replicas(key)[-1]
+                        await c.partition(set(c.urls) - {cut}, {cut})
                     await asyncio.gather(
                         writer(urls, key, w, args.writes, log, exp, done),
                         *(reader(urls, key, r, log, exp, done) for _ in range(args.readers)))
+                    if args.partition:
+                        await c.heal()
                 print(f"  trial {trial}/{args.trials} done", flush=True)
     return csv_path
 
@@ -157,10 +169,13 @@ def main() -> None:
     p.add_argument("--writes", type=int, default=100, help="writes per setting per trial")
     p.add_argument("--readers", type=int, default=4)
     p.add_argument("--delay", type=int, nargs=2, default=[5, 50], metavar=("MIN", "MAX"))
-    p.add_argument("--name", default="stale_reads", help="output file prefix")
+    p.add_argument("--name", default=None, help="output file prefix")
+    p.add_argument("--partition", action="store_true",
+                   help="cut one replica of the key off while the workload runs")
     p.add_argument("--analyse-only", action="store_true",
                    help="skip the run and analyse an existing results/<name>.csv")
     args = p.parse_args()
+    args.name = args.name or ("stale_reads_partition" if args.partition else "stale_reads")
     csv_path = Path(args.out) / f"{args.name}.csv"
     if not args.analyse_only:
         csv_path = asyncio.run(run(args))

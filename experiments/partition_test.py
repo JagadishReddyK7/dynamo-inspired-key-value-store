@@ -25,11 +25,14 @@ replicas it did reach (here: on c itself), exactly as in Dynamo. Client2's
 later v2 write is made with a context that covers it, so it is superseded.
 
 Usage:  python experiments/partition_test.py [--policy both|siblings|lww] [--no-spawn]
+Output: results/partition_summary.csv - per policy and phase (partitioned /
+        healed / reconciled): availability and the versions each read returned.
 """
 
 from __future__ import annotations
 
 import asyncio
+import csv
 import sys
 from pathlib import Path
 
@@ -37,13 +40,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from client.client import KVClient, QuorumError, make_client_id  # noqa: E402
 from experiments.common import base_parser, cluster, config_variant  # noqa: E402
+from kvstore.policies import lww_winner  # noqa: E402
+from kvstore.storage import Version  # noqa: E402
 from kvstore.vclock import VectorClock  # noqa: E402
+
+CSV_FIELDS = ["policy", "phase", "side", "op", "quorum", "ok", "versions_returned", "values"]
 
 
 class Checks:
     def __init__(self, title: str):
         self.title = title
         self.failed = 0
+        self.rows: list[dict] = []   # one row per observed operation -> partition_summary.csv
+
+    def record(self, phase: str, side: str, op: str, quorum: str, ok: bool,
+               res=None) -> None:
+        self.rows.append({"policy": self.title, "phase": phase, "side": side, "op": op,
+                          "quorum": quorum, "ok": int(ok),
+                          "versions_returned": len(res.versions) if res is not None else "",
+                          "values": "|".join(sorted(map(str, res.values))) if res is not None else ""})
 
     def check(self, ok: bool, what: str, detail: str = "") -> bool:
         print(f"  [{'PASS' if ok else 'FAIL'}] {what}" + (f"  ({detail})" if detail and not ok else ""))
@@ -69,6 +84,16 @@ async def replica_sets(c, key, replicas):
     return [version_set(s["store"].get(key, [])) for s in states]
 
 
+async def print_replicas(c, key, replicas, when: str) -> None:
+    """Show the versions (value + vector clock) each replica stores."""
+    print(f"  replica contents {when}:")
+    states = await asyncio.gather(*(c.state(n) for n in replicas))
+    for node, s in zip(replicas, states):
+        versions = ", ".join(f"{v['value']!r} {VectorClock.from_dict(v['clock'])}"
+                             for v in s["store"].get(key, []))
+        print(f"    {node}: [{versions}]")
+
+
 async def converged(c, key, replicas, timeout_s=3.0) -> bool:
     loop = asyncio.get_running_loop()
     end = loop.time() + timeout_s
@@ -81,7 +106,7 @@ async def converged(c, key, replicas, timeout_s=3.0) -> bool:
         await asyncio.sleep(0.1)
 
 
-async def scenario(args, policy: str) -> int:
+async def scenario(args, policy: str) -> Checks:
     cfg_path = config_variant(args.config, conflict_policy=policy)
     t = Checks(policy)
     print(f"\n=== policy: {policy} ===")
@@ -89,7 +114,7 @@ async def scenario(args, policy: str) -> int:
         state = await c.state(next(iter(c.urls)))
         if state.get("conflict_policy") != policy:
             print(f"  SKIP: the running cluster uses {state.get('conflict_policy')!r}")
-            return 0
+            return t
         key = f"partition-{policy}-{make_client_id('k')}"
         a, b, cc = c.replicas(key)
         side1 = [n for n in c.urls if n != cc]
@@ -105,18 +130,25 @@ async def scenario(args, policy: str) -> int:
         async with KVClient(c.urls[a], make_client_id("c1")) as client1, \
                 KVClient(c.urls[cc], make_client_id("c2")) as client2:
             # 3a. minority side: quorum operations fail
-            t.check(await expect_quorum_error(client2.get(key, r=2)), "side2: R=2 read fails")
-            t.check(await expect_quorum_error(client2.put(key, "rejected", w=2)),
-                    "side2: W=2 write fails")
+            failed = await expect_quorum_error(client2.get(key, r=2))
+            t.record("partitioned", "minority", "get", "R=2", not failed)
+            t.check(failed, "side2: R=2 read fails")
+            failed = await expect_quorum_error(client2.put(key, "rejected", w=2))
+            t.record("partitioned", "minority", "put", "W=2", not failed)
+            t.check(failed, "side2: W=2 write fails")
             # 3b. minority side: R=1 / W=1 still work
             res2 = await client2.get(key, r=1)
+            t.record("partitioned", "minority", "get", "R=1", True, res2)
             v2 = (await client2.put(key, "v2", context=res2.context, w=1))["version"]
+            t.record("partitioned", "minority", "put", "W=1", True)
             t.check(True, "side2: R=1 read + W=1 write of v2 succeed")
             # 3c. majority side stays available with quorums
             res1 = await client1.get(key, r=2)
+            t.record("partitioned", "majority", "get", "R=2", True, res1)
             t.check(res1.values == ["v0"], "side1: R=2 read succeeds and sees v0",
                     f"got {res1.values}")
             v1 = (await client1.put(key, "v1", context=res1.context, w=2))["version"]
+            t.record("partitioned", "majority", "put", "W=2", True)
             t.check(True, "side1: W=2 write of v1 succeeds")
 
         # 4. heal
@@ -125,6 +157,7 @@ async def scenario(args, policy: str) -> int:
         # 5. verify the declared rule
         async with KVClient(c.urls[a], make_client_id("c3"), r=3, w=3) as client3:
             res = await client3.get(key)
+            t.record("healed", "all", "get", "R=3", True, res)
             if policy == "siblings":
                 t.check(sorted(res.values) == ["v1", "v2"],
                         "R=3 read returns exactly 2 siblings {v1, v2}", f"got {res.values}")
@@ -133,7 +166,7 @@ async def scenario(args, policy: str) -> int:
                     t.check(k1.concurrent_with(k2), "sibling clocks are concurrent",
                             f"{k1} vs {k2}")
             else:
-                winner = max((v1, v2), key=lambda v: (v["timestamp_ms"], v["coordinator"]))
+                winner = lww_winner([Version.from_dict(v1), Version.from_dict(v2)]).to_dict()
                 t.check(res.values == [winner["value"]],
                         f"R=3 read returns only the LWW winner {winner['value']!r}",
                         f"got {res.values}")
@@ -146,10 +179,12 @@ async def scenario(args, policy: str) -> int:
             t.check(await converged(c, key, [a, b, cc]),
                     "after read repair a, b, c hold the same version set",
                     str(await replica_sets(c, key, [a, b, cc])))
+            await print_replicas(c, key, [a, b, cc], "after heal + read repair")
 
             if policy == "siblings":
                 merged = await client3.reconcile(key, lambda vals: "+".join(sorted(vals)))
                 after = await client3.get(key)
+                t.record("reconciled", "all", "get", "R=3", True, after)
                 t.check(merged.values == ["v1+v2"] and after.values == ["v1+v2"],
                         "client reconciliation leaves 1 merged version", f"got {after.values}")
                 t.check(await converged(c, key, [a, b, cc]),
@@ -158,19 +193,37 @@ async def scenario(args, policy: str) -> int:
                 # the next write, made with the read context, supersedes both siblings
                 await client3.put(key, "v3", context=res.context)
                 after = await client3.get(key)
+                t.record("reconciled", "all", "get", "R=3", True, after)
                 t.check(after.values == ["v3"] and await converged(c, key, [a, b, cc]),
                         "a write with the read context supersedes both versions everywhere",
                         f"got {after.values}")
+            await print_replicas(c, key, [a, b, cc], "after reconciliation")
 
     print(f"  -> {policy}: {'PASS' if t.failed == 0 else f'FAIL ({t.failed} checks)'}")
-    return t.failed
+    return t
+
+
+def write_summary(rows: list[dict], out: Path) -> Path:
+    """Versions returned / availability per phase -> results/partition_summary.csv."""
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "partition_summary.csv"
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
 
 
 async def run(args) -> int:
     policies = ["siblings", "lww"] if args.policy == "both" else [args.policy]
     failed = 0
+    rows: list[dict] = []
     for policy in policies:
-        failed += await scenario(args, policy)
+        t = await scenario(args, policy)
+        failed += t.failed
+        rows += t.rows
+    if rows:
+        print(f"\nwrote {write_summary(rows, Path(args.out))}")
     return failed
 
 

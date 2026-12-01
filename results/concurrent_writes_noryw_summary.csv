@@ -1,0 +1,4 @@
+policy,r,w,trials,acked_items,items_lost,own_write_restored,mean_siblings_before_reconcile,lost_pct,get_p50_ms,put_p50_ms,mean_versions_per_read
+siblings,1,1,5,300,7,0,1.8,2.33,16.03,16.17,2.68
+siblings,2,2,5,300,0,0,2.0,0.0,29.29,28.87,2.22
+siblings,3,3,5,300,0,0,1.8,0.0,43.15,42.19,1.92

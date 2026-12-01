@@ -83,3 +83,9 @@ def test_policy_lww_picks_latest_then_node_tiebreak():
     assert resolve([a, b], "lww") == [b]
     c, d = ver("c", ts=7, node="n1", c1=1), ver("d", ts=7, node="n3", c2=1)
     assert resolve([c, d], "lww") == [d]
+
+
+def test_policy_lww_full_tie_is_independent_of_reply_order():
+    # same millisecond, same coordinator, concurrent clocks
+    e, f = ver("e", ts=7, node="n1", c1=1), ver("f", ts=7, node="n1", c2=1)
+    assert resolve([e, f], "lww") == resolve([f, e], "lww") == [f]

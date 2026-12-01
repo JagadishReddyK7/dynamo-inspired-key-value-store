@@ -1,0 +1,8 @@
+  victim n3; 20 keys replicated on it
+  [PASS] victim holds v1 for every key before the crash
+  killed n3 (SIGKILL)
+  [PASS] W=2 writes succeed while the victim is down  (20/20)
+  [PASS] restarted victim recovered its data from the log
+  [PASS] anti-entropy delivered every missed write without any read  (20/20 keys after 10s max)
+
+OVERALL: PASS

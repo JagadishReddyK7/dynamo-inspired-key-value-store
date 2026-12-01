@@ -45,7 +45,7 @@ from urllib.parse import quote
 import aiohttp
 
 from kvstore.policies import lww_winner
-from kvstore.storage import Version, reconcile
+from kvstore.storage import Version, live, reconcile
 from kvstore.vclock import VectorClock
 
 
@@ -166,6 +166,7 @@ class KVClient:
             versions = [lww_winner(seen + [mine_v])]
         else:
             versions = reconcile(seen + [mine_v])
+        versions = live(versions)    # our own last write may have been a delete
         context = VectorClock.from_dict(result.context).merge(mine_v.clock).to_dict()
         return GetResult(versions=[v.to_dict() for v in versions], context=context,
                          coordinator=result.coordinator, own_write_added=True)
@@ -258,6 +259,34 @@ class KVClient:
             self._log(op="put", key=key, node=version.get("coordinator") or base, w=w,
                       start_ms=start, end_ms=end, ok=1,
                       value=json.dumps(value, sort_keys=True))
+            return data
+
+    async def delete(self, key: str, context: dict | None = None,
+                     w: int | None = None) -> dict:
+        """DELETE /kv/{key}?w=..  Writes a tombstone that supersedes every version
+        in `context` (pass the context of a GET to delete what you read).
+        Returns {"key", "version", "acks"}."""
+        w = w or self.w
+        async with self._write_lock:
+            sent_ctx = (VectorClock.from_dict(context)
+                        .merge(VectorClock.from_dict(self._own_clock.get(key)))).to_dict()
+            base = self._pick_url()
+            body = {"context": sent_ctx, "client_id": self.client_id}
+            start = _now_ms()
+            try:
+                data = await self._request("DELETE", f"{base}/kv/{quote(key, safe='')}",
+                                           {"w": w}, body)
+            except KVError as exc:
+                self._log(op="delete", key=key, node=base, w=w, start_ms=start,
+                          end_ms=_now_ms(), ok=0, error=exc.code)
+                raise
+            end = _now_ms()
+            version = data.get("version", {})
+            self._observe(key, version.get("clock"))
+            if version:
+                self._last_written[key] = version
+            self._log(op="delete", key=key, node=version.get("coordinator") or base, w=w,
+                      start_ms=start, end_ms=end, ok=1)
             return data
 
     async def reconcile(self, key: str, merge_fn: Callable[[list[Any]], Any],

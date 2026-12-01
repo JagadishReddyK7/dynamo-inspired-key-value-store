@@ -1,0 +1,6 @@
+wrote /Users/erva_rishitha/Downloads/Distri_Project/dynamo-inspired-key-value-store/results/fig1_latency.png
+wrote /Users/erva_rishitha/Downloads/Distri_Project/dynamo-inspired-key-value-store/results/fig2_stale_reads.png
+wrote /Users/erva_rishitha/Downloads/Distri_Project/dynamo-inspired-key-value-store/results/fig3_availability.png
+wrote /Users/erva_rishitha/Downloads/Distri_Project/dynamo-inspired-key-value-store/results/fig4_versions.png
+wrote /Users/erva_rishitha/Downloads/Distri_Project/dynamo-inspired-key-value-store/results/fig5_latency_under_partition.png
+wrote /Users/erva_rishitha/Downloads/Distri_Project/dynamo-inspired-key-value-store/results/fig6_partition_sides.png

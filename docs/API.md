@@ -51,6 +51,12 @@ Request body:
 **200**: `{"key": "cart", "version": <Version>, "acks": 2}`
 **503 / 400**: same formats as for GET.
 
+### `DELETE /kv/{key}?w=<1..N>`
+
+Body `{"context": {...}, "client_id": "c7"}`. Writes a **tombstone**: a version with `"deleted": true` and `"value": null`, with the same clock rule as a PUT. Tombstones replicate like any other version. A GET never returns them, but their clocks stay in the `context`, so a delete that is concurrent with a write leaves the write visible, and a later PUT with the GET context supersedes the tombstone. Reply as for PUT.
+
+Every Version also has a `"deleted"` field (`false` for normal writes).
+
 ---
 
 ## 2. Internal replica API (node to node, always sent through `NetworkShim`)
@@ -63,6 +69,15 @@ Every request carries the header `X-From-Node: <node_id>`. If the receiver has t
 | `PUT` | `/internal/replica/{key}` | `{"versions": [<Version>...]}` | `{"ok": true, "changed": bool}` |
 
 Both replication writes and read repair use `PUT /internal/replica`. The replica applies each version with `LocalStore.put_many`.
+
+**Anti-entropy** (every `anti_entropy.interval_ms`, default 1000 in `config/cluster.json`, 0 = off):
+
+| Method | Path | Body | Reply |
+|---|---|---|---|
+| `POST` | `/internal/sync` | `{"digests": {key: digest}}` for every key the sender stores that the receiver also replicates | `{"versions": {key: [<Version>...]}, "want": [key...]}`: the receiver's versions of keys whose digest differs or that the sender lacks, and the keys it wants |
+| `POST` | `/internal/batch` | `{"items": {key: [<Version>...]}}` | `{"ok": true, "changed": n}` |
+
+A digest is a hash of the sorted sibling set, so equal sets give equal digests regardless of order.
 
 ---
 
@@ -88,13 +103,15 @@ Both replication writes and read repair use `PUT /internal/replica`. The replica
 |---|---|
 | Replicas per key | N = 3, the first 3 distinct nodes clockwise on the consistent-hash ring (64 virtual nodes per node) |
 | Membership | Static, from `config/cluster.json` (no gossip) |
-| Quorum | Strict: only the N replicas in the preference list count. Sloppy quorum + hinted handoff is an optional extension. |
+| Quorum | Strict: only the N replicas in the preference list count. Sloppy quorum + hinted handoff are deliberately not used: with them a "successful" W=2 write may land on non-replicas, and the R + W > N overlap guarantee measured in the experiments would no longer hold. |
 | Replication | The coordinator sends to all N replicas in parallel and replies after W acks. The other sends keep running in the background. |
 | Vector clock actor | **Client ID** (avoids lost updates that node-ID clocks allow) |
-| Conflict policy | Config `conflict_policy`: `siblings` (default, client reconciles) or `lww` (`max(timestamp_ms, coordinator)`) |
-| Convergence | Read repair on every GET (after waiting, within the timeout, for late replies too). Anti-entropy is optional. |
+| Conflict policy | Config `conflict_policy`: `siblings` (default, client reconciles) or `lww` (`max(timestamp_ms, coordinator, clock)`; the clock only breaks exact ties) |
+| Convergence | Read repair on every GET (after waiting, within the timeout, for late replies too), plus periodic anti-entropy (digest exchange between replicas) so keys that are never read also converge. |
+| Deletes | Tombstone versions (`deleted: true`), hidden from GET results but kept in the context. Tombstones are never garbage-collected (simple and safe at our scale). |
+| Durability | Optional (`storage.data_dir` or `--data-dir`): each node appends every change to `<data_dir>/<node>.log` and replays + compacts it on start-up; a torn last line from a crash is ignored. `storage.fsync` forces an fsync per write. |
 | Failed writes | A PUT that misses its quorum may still be applied on the replicas it reached (as in Dynamo). |
 | Stale read | A read that misses the latest write *acknowledged before the read was sent* |
 | Clock tracking | The client merges every clock it sees into a per-key `own_clock` and sends it on each PUT (client rule 3) |
-| Out of scope | Deletes and tombstones, persistence to disk, dynamic membership. State these in the report as deliberate limits. |
+| Out of scope | Sloppy quorum and hinted handoff (they would break the strict-quorum guarantee the experiments measure), dynamic membership, tombstone garbage collection. |
 | LWW timestamps | Wall-clock time from the coordinator. All nodes share one clock on localhost; on real machines clock skew would make LWW pick the "wrong" winner. Mention this in the report. |

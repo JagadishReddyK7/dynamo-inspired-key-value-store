@@ -21,10 +21,13 @@ RESULTS = ROOT / "results"
 
 FULL = [
     ("partition_test", ["experiments/partition_test.py"]),
+    ("crash_recovery", ["experiments/crash_recovery.py"]),
     ("latency", ["experiments/latency.py"]),
     ("stale_reads", ["experiments/stale_reads.py", "--trials", "5"]),
     ("stale_reads_wide", ["experiments/stale_reads.py", "--name", "stale_reads_wide",
                           "--delay", "5", "200", "--trials", "3", "--writes", "60"]),
+    ("stale_reads_partition", ["experiments/stale_reads.py", "--partition",
+                               "--trials", "3", "--writes", "60"]),
     ("availability", ["experiments/availability.py"]),
     ("concurrent_writes", ["experiments/concurrent_writes.py"]),
     ("concurrent_writes_noryw", ["experiments/concurrent_writes.py", "--no-ryw",
@@ -34,6 +37,7 @@ FULL = [
 
 QUICK = [
     ("partition_test", ["experiments/partition_test.py"]),
+    ("crash_recovery", ["experiments/crash_recovery.py", "--keys", "5"]),
     ("latency", ["experiments/latency.py", "--ops", "40"]),
     ("stale_reads", ["experiments/stale_reads.py", "--trials", "2", "--writes", "20"]),
     ("availability", ["experiments/availability.py", "--ops", "8"]),

@@ -22,6 +22,16 @@ GET(key, R):
      replies too, then push the reconciled versions to every replica whose
      reply was missing some of them.
   6. fail with QuorumNotMet if fewer than R replies before timeout.
+  Tombstones (deleted versions) stay in the context but are never returned.
+
+DELETE(key, context, client_id, W) is a PUT of a tombstone version.
+
+ANTI-ENTROPY (background, every `anti_entropy_ms`): for every other node P, send
+P the digests of all keys this node holds that P is also a replica of
+(POST /internal/sync). P answers with its versions of every such key whose
+digest differs or that this node does not have yet, plus the keys it wants.
+Both sides then hold the reconciled versions. This makes replicas converge
+after a partition or a lost message even if nobody reads the key.
 """
 
 from __future__ import annotations
@@ -34,7 +44,7 @@ from urllib.parse import quote
 from . import policies
 from .network_shim import NetworkShim, PeerUnreachable
 from .ring import ConsistentHashRing
-from .storage import LocalStore, Version, context_of, reconcile
+from .storage import LocalStore, Version, context_of, live, reconcile
 from .vclock import VectorClock
 
 
@@ -121,11 +131,13 @@ class Coordinator:
 
     # ---- client operations ----------------------------------------------------
     async def put(self, key: str, value, context: dict, client_id: str,
-                  w: int) -> tuple[Version, int]:
-        """Returns (the Version that was written, number of acks). Raises QuorumNotMet."""
+                  w: int, deleted: bool = False) -> tuple[Version, int]:
+        """Returns (the Version that was written, number of acks). Raises QuorumNotMet.
+        With deleted=True the version is a tombstone (a DELETE)."""
         self.check_quorum_arg("w", w)
         clock = VectorClock.from_dict(context).increment(client_id)
-        version = Version(value, clock, timestamp_ms=now_ms(), coordinator=self.self_id)
+        version = Version(None if deleted else value, clock, timestamp_ms=now_ms(),
+                          coordinator=self.self_id, deleted=deleted)
         replicas = self.ring.preference_list(key, self.n)
         deadline = asyncio.get_running_loop().time() + self.timeout_s
         tasks = self._fan_out(replicas, "PUT", replica_path(key),
@@ -148,7 +160,7 @@ class Coordinator:
         replies = {node: _parse_versions(body) for node, body in raw.items()}
         versions = reconcile(v for vs in replies.values() for v in vs)
         context = context_of(versions).to_dict()
-        answer = policies.resolve(versions, self.conflict_policy)
+        answer = live(policies.resolve(versions, self.conflict_policy))
         self._spawn(self._repair_after_all_replies(key, tasks, deadline))
         return answer, context
 
@@ -188,6 +200,62 @@ class Coordinator:
             for res in results:
                 if isinstance(res, BaseException) and not isinstance(res, PeerUnreachable):
                     raise res
+
+    # ---- anti-entropy ------------------------------------------------------------
+    def shared_keys(self, peer: str) -> list[str]:
+        """Keys this node stores for which `peer` is also a replica."""
+        return [k for k in self.store.keys()
+                if peer in self.ring.preference_list(k, self.n)]
+
+    def answer_sync(self, sender: str, digests: dict[str, str]) -> dict:
+        """Serve POST /internal/sync from `sender`: return our versions of every
+        key we share with it whose digest differs (or that it lacks), and the
+        keys for which we want its versions."""
+        versions: dict[str, list[dict]] = {}
+        want: list[str] = []
+        for key, theirs in digests.items():
+            if self.store.digest(key) != theirs:
+                mine = self.store.get(key)
+                if mine:
+                    versions[key] = [v.to_dict() for v in mine]
+                want.append(key)
+        for key in self.shared_keys(sender):
+            if key not in digests:
+                versions[key] = [v.to_dict() for v in self.store.get(key)]
+        return {"versions": versions, "want": want}
+
+    async def sync_with(self, peer: str) -> int:
+        """One anti-entropy exchange with `peer`. Returns the number of keys
+        that changed on either side. Raises PeerUnreachable."""
+        digests = {k: self.store.digest(k) for k in self.shared_keys(peer)}
+        reply = await self.shim.send(peer, "POST", "/internal/sync",
+                                     {"digests": digests}, timeout_s=self.timeout_s)
+        changed = 0
+        for key, vs in (reply.get("versions") or {}).items():
+            changed += self.store.put_many(key, (Version.from_dict(v) for v in vs))
+        items = {k: [v.to_dict() for v in self.store.get(k)]
+                 for k in reply.get("want") or [] if self.store.get(k)}
+        if items:
+            res = await self.shim.send(peer, "POST", "/internal/batch", {"items": items},
+                                       timeout_s=self.timeout_s)
+            changed += int(res.get("changed", 0))
+        return changed
+
+    async def anti_entropy_round(self) -> int:
+        peers = [p for p in self.ring.node_ids if p != self.self_id]
+        results = await asyncio.gather(*(self.sync_with(p) for p in peers),
+                                       return_exceptions=True)
+        return sum(r for r in results if isinstance(r, int))
+
+    async def anti_entropy_loop(self, interval_ms: int) -> None:
+        while True:
+            await asyncio.sleep(interval_ms / 1000.0)
+            try:
+                await self.anti_entropy_round()
+            except asyncio.CancelledError:
+                raise
+            except Exception:   # never let a bad round kill the loop
+                pass
 
     async def close(self) -> None:
         tasks = list(self._background)
